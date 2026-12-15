@@ -31,9 +31,6 @@ use Sabre\VObject\Recur\NoInstancesException;
  * occurrence, and if a resource is already booked or no participant is left, the date is skipped
  * (added as EXDATE to the rule).
  *
- * A series whose master VEVENT the client marked with STATUS:CANCELLED ends where it was cancelled:
- * $materializedUntil is set to that time and no longer moves, the occurrences after it are deleted.
- *
  * @package org.openpsa.calendar
  */
 class org_openpsa_calendar_recurrence
@@ -365,8 +362,7 @@ class org_openpsa_calendar_recurrence
     public function extend(org_openpsa_calendar_event_dba $master, int $until) : bool
     {
         if (   !$master->is_master()
-            || $until <= $master->materializedUntil
-            || self::is_cancelled($master)) {
+            || $until <= $master->materializedUntil) {
             return false;
         }
         $master->materializedUntil = $until;
@@ -484,7 +480,20 @@ class org_openpsa_calendar_recurrence
             }
             if ($occurrence) {
                 $keep[$occurrence->id] = true;
-                if ($this->is_frozen($occurrence) || $occurrence->recurrenceDetached) {
+                if ($this->is_frozen($occurrence)) {
+                    continue;
+                }
+                if ($occurrence->recurrenceDetached) {
+                    // Edited on its own, but the series' status still applies
+                    if (   $occurrence->cancelled != $master->cancelled
+                        && !$this->write_occurrence($master, $occurrence, [
+                            'cancelled' => $master->cancelled,
+                            'start' => $occurrence->start,
+                            'end' => $occurrence->end
+                        ], $this->get_member_ids($occurrence->id), $this->get_resource_ids($occurrence->id))) {
+                        $exdates[] = $recurrence_id;
+                        $this->delete_quietly($occurrence);
+                    }
                     continue;
                 }
             } elseif (!$first && $recurrence_id + $duration <= $now) {
@@ -509,7 +518,6 @@ class org_openpsa_calendar_recurrence
             if (   !isset($keep[$occurrence->id])
                 && !$this->is_frozen($occurrence)
                 && (   !$occurrence->recurrenceDetached
-                    || $occurrence->recurrenceId > $limit
                     || !$this->is_instance($master, $occurrence->recurrenceId))) {
                 $this->delete_quietly($occurrence);
             }
@@ -538,6 +546,7 @@ class org_openpsa_calendar_recurrence
             'type' => $master->type,
             'busy' => $master->busy,
             'tentative' => $master->tentative,
+            'cancelled' => $master->cancelled,
             'orgOpenpsaAccesstype' => $master->orgOpenpsaAccesstype
         ];
     }
@@ -545,15 +554,6 @@ class org_openpsa_calendar_recurrence
     private function get_date(int $timestamp, DateTimeZone $tz) : string
     {
         return (new DateTimeImmutable('@' . $timestamp))->setTimezone($tz)->format('Y-m-d');
-    }
-
-    /**
-     * Whether the client cancelled the series (STATUS:CANCELLED on the master VEVENT of the stored copy)
-     */
-    public static function is_cancelled(org_openpsa_calendar_event_dba $master) : bool
-    {
-        $vevent = org_openpsa_calendar_vcal::get_stored_vevent($master);
-        return $vevent !== null && strtoupper((string) $vevent->STATUS) === 'CANCELLED';
     }
 
     /**
@@ -605,6 +605,8 @@ class org_openpsa_calendar_recurrence
         $occurrence ??= new org_openpsa_calendar_event_dba;
         $changed = $new;
         $times_changed = $new || $occurrence->start != $values['start'] || $occurrence->end != $values['end'];
+        // Cancelled occurrences don't block anyone, so they're checked again when they're restored
+        $restored = !$new && $occurrence->cancelled && empty($values['cancelled']);
         foreach ($values as $field => $value) {
             if ($occurrence->$field != $value) {
                 $occurrence->$field = $value;
@@ -621,7 +623,7 @@ class org_openpsa_calendar_recurrence
 
         $occurrence->participants = array_fill_keys($participants, true);
         $occurrence->resources = array_fill_keys($resources, true);
-        if (   ($times_changed || $members_changed)
+        if (   ($times_changed || $members_changed || $restored)
             && !$this->resolve_conflicts($master, $occurrence)) {
             return false;
         }
@@ -715,8 +717,6 @@ class org_openpsa_calendar_recurrence
     {
         if (   !$master->is_master()
             || $recurrence_id === $master->recurrenceId
-            // e.g. after the series was cancelled
-            || ($master->recurrenceUntil && $recurrence_id > $master->recurrenceUntil)
             || !$this->is_instance($master, $recurrence_id)) {
             debug_add('Ignoring override for ' . date('c', $recurrence_id) . ', event #' . $master->id . ' has no such occurrence', MIDCOM_LOG_INFO);
             return false;
